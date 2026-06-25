@@ -1,5 +1,21 @@
 <!DOCTYPE html>
 <html lang="en">
+   <div id="auth-gate">
+     <input id="auth-email" type="email" placeholder="you@example.com">
+     <button id="btn-send-magic-link" onclick="signInWithMagicLink()">Send magic link</button>
+   </div>
+   <span id="auth-user-email"></span>
+   <button id="btn-sign-out" onclick="signOutUser()">Sign out</button>
+   <span id="live-conn-status"></span>
+   <table><tbody id="live-signals-tbody"></tbody></table>
+
+   <div id="subscribe-gate" style="display:none">
+     <p>You're viewing simulated demo data. Subscribe for live signals:</p>
+     <button onclick="subscribe('monthly')">₹500 / month</button>
+     <button onclick="subscribe('yearly')">₹5000 / year</button>
+   </div>
+
+   <table><tbody id="paper-trades-tbody"></tbody></table>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -4812,6 +4828,742 @@ function discoAnalyze(p1, p2) {
   if (currentMode !== 'swing') setMode('swing');
   else runAnalysis();
 }
+</script>
+<!-- =========================================================================
+     FRONTEND SYNC LOGIC (Multi-User, Subscription-Gated) — drop into your
+     GitHub Pages dashboard HTML, before </body>.
+
+     ACCESS MODEL (three tiers):
+       1. Signed out            -> no data at all, just the sign-in form.
+       2. Signed in, NOT paid   -> simulated/demo signals only (clearly
+                                    labeled), plus a subscribe prompt.
+       3. Signed in AND paid    -> real global_signals data, live updates.
+     Tier 2 vs 3 is enforced by Postgres RLS (profiles.is_active_subscriber),
+     not just hidden in the UI — an unpaid user's direct API calls to
+     global_signals return zero rows regardless of what this script renders.
+
+     Required markup IDs:
+       <tbody id="live-signals-tbody">          signal rows render here
+       <tbody id="paper-trades-tbody">          paper trade rows render here (optional)
+       <span  id="live-conn-status">            optional, realtime/demo status
+       <div   id="auth-gate">                   shown when signed out
+       <input id="auth-email">                  email input for magic link
+       <button id="btn-send-magic-link">        calls signInWithMagicLink()
+       <button id="btn-sign-out">                calls signOutUser()
+       <span  id="auth-user-email">             optional, shows signed-in email
+       <div   id="subscribe-gate">              shown when signed in but unpaid
+       <button onclick="subscribe('monthly')">  ₹500 / month
+       <button onclick="subscribe('yearly')">   ₹5000 / year
+
+     Exposes on window:
+       signInWithMagicLink(), signOutUser()
+       subscribe('monthly' | 'yearly')          opens Razorpay Checkout
+       addToWatchlist(symbol, notes), removeFromWatchlist(symbol)
+       openPaperTrade({ pairKey, symbol, side, qty, entryPrice }) — entryPrice
+         optional; if omitted, pulls the latest price for `symbol` from the
+         most recent matching row currently in #live-signals-tbody's data.
+       openPaperTradeFromSignal(signalRow, symbol, side, qty) — convenience
+         wrapper that reads entry price straight off a rendered signal.
+       closePaperTrade(tradeId, exitPrice)
+       cancelPaperTrade(tradeId)
+     — wire these to your own buttons/forms.
+     ========================================================================= -->
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+<script>
+// -----------------------------------------------------------------------
+// Public, read-only-by-design credentials. Safe to ship client-side:
+//   - this is the anon key, NOT the service_role key
+//   - RLS on global_signals only grants SELECT to active subscribers
+//     (see supabase_schema.sql section 3b) — unpaid users get zero rows
+//   - RLS on watchlist/paper_trades scopes every row to auth.uid()
+//   - system_config (the Upstox token vault) has zero anon/authenticated policies
+// -----------------------------------------------------------------------
+const SUPABASE_URL = 'https://YOUR-PROJECT-REF.supabase.co';
+const SUPABASE_ANON_KEY = 'YOUR-PUBLIC-ANON-KEY';
+
+// Razorpay's publishable Key ID — NOT the Key Secret. Safe client-side;
+// it can only be used to open Checkout, never to charge or fetch anything.
+const RAZORPAY_KEY_ID = 'YOUR-RAZORPAY-KEY-ID';
+
+const PRICING = {
+  monthly: { label: '1 Month', amountRupees: 500 },
+  yearly:  { label: '1 Year',  amountRupees: 5000 },
+};
+
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+const MAX_ROWS_SHOWN = 50;
+
+// -----------------------------------------------------------------------
+// Session-scoped state. Reset on every sign-in/sign-out.
+// -----------------------------------------------------------------------
+let currentUser = null;
+let isSubscriber = false;        // mirrors profiles.is_active_subscriber for THIS user
+let watchedSet = new Set();      // symbols AND/OR pair_keys the user is tracking
+let realtimeChannel = null;
+let lastPriceBySymbol = new Map(); // symbol -> latest known price, from signal rows seen
+let openPaperTradesById = new Map(); // cache of the user's own open trades, for closePaperTrade()
+
+// =========================================================================
+// UI helpers
+// =========================================================================
+function setConnStatus(state) {
+  const el = document.getElementById('live-conn-status');
+  if (!el) return;
+  const map = {
+    connecting: ['CONNECTING…', 'var(--muted)'],
+    live:       ['● LIVE',       'var(--accent)'],
+    error:      ['● DISCONNECTED', 'var(--red)'],
+    signedout:  ['SIGN IN TO VIEW', 'var(--muted)'],
+    demo:       ['◐ DEMO DATA — SUBSCRIBE FOR LIVE', 'var(--warn)'],
+  };
+  const [label, color] = map[state] || map.connecting;
+  el.textContent = label;
+  el.style.color = color;
+}
+
+function fmtSignalPill(type) {
+  const cls = { LONG: 'pill-long', SHORT: 'pill-short', WATCH: 'pill-watch' }[type] || 'pill-neutral';
+  return `<span class="signal-pill ${cls}">${type}</span>`;
+}
+
+function renderRow(row, isNew = false) {
+  return `
+    <tr data-id="${row.id}" class="${isNew ? 'row-flash' : ''}">
+      <td style="font-weight:700">${row.symbol_1} <span style="color:var(--muted)">/</span> ${row.symbol_2}</td>
+      <td>${fmtSignalPill(row.signal_type)}</td>
+      <td style="color:var(--accent3)">${Number(row.z_score).toFixed(2)}</td>
+      <td style="color:var(--green)">${Number(row.correlation).toFixed(3)}</td>
+      <td style="color:${row.p_value < 0.05 ? 'var(--green)' : 'var(--warn)'}">${Number(row.p_value).toFixed(3)}</td>
+      <td style="color:var(--accent)">${Number(row.composite_score).toFixed(0)}</td>
+      <td style="font-family:'Space Mono',monospace;font-size:10px;color:var(--muted)">
+        ${new Date(row.generated_at).toLocaleTimeString('en-IN')}
+      </td>
+    </tr>`;
+}
+
+function injectFlashStyleOnce() {
+  if (document.getElementById('row-flash-style')) return;
+  const style = document.createElement('style');
+  style.id = 'row-flash-style';
+  style.textContent = `
+    @keyframes rowFlash { 0% { background: rgba(0,229,160,0.25); } 100% { background: transparent; } }
+    .row-flash { animation: rowFlash 1.6s ease-out; }
+  `;
+  document.head.appendChild(style);
+}
+
+function renderEmptyState(message) {
+  const tbody = document.getElementById('live-signals-tbody');
+  if (tbody) {
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:20px;">${message}</td></tr>`;
+  }
+}
+
+// =========================================================================
+// Watchlist matching — a global signal "matches" if the user is tracking
+// either leg of the pair, or the exact pair itself.
+// =========================================================================
+function isSignalWatched(row) {
+  if (watchedSet.size === 0) return false;
+  return (
+    watchedSet.has(row.pair_key) ||
+    watchedSet.has(row.symbol_1) ||
+    watchedSet.has(row.symbol_2)
+  );
+}
+
+function trackLatestPrices(row) {
+  if (row.price_1 != null) lastPriceBySymbol.set(row.symbol_1, Number(row.price_1));
+  if (row.price_2 != null) lastPriceBySymbol.set(row.symbol_2, Number(row.price_2));
+}
+
+// =========================================================================
+// Subscription gating — mirrors profiles.is_active_subscriber for the
+// current user. This is a UX convenience only; the real enforcement is the
+// RLS policy on global_signals (see supabase_schema.sql section 3b). Even
+// if this client-side check were skipped entirely, an unpaid user's queries
+// against global_signals would still come back empty.
+// =========================================================================
+async function loadSubscriptionStatus(userId) {
+  const { data, error } = await sb
+    .from('profiles')
+    .select('is_active_subscriber, subscription_tier, subscription_plan, current_period_end')
+    .eq('id', userId)
+    .single();
+
+  if (error) {
+    console.error('Failed to load subscription status:', error);
+    isSubscriber = false;
+    return;
+  }
+  isSubscriber = !!data?.is_active_subscriber;
+}
+
+function showSubscribeGate(show) {
+  const gate = document.getElementById('subscribe-gate');
+  if (gate) gate.style.display = show ? '' : 'none';
+}
+
+/**
+ * Switches the dashboard between live (paid) and simulated (unpaid) mode.
+ * Call this after every subscription-status refresh.
+ */
+async function renderForSubscriptionState() {
+  showSubscribeGate(!isSubscriber);
+
+  if (isSubscriber) {
+    unsubscribeFromDemoMode();
+    await loadFilteredSignals();
+    subscribeToLiveSignals();
+  } else {
+    unsubscribeFromLiveSignals();
+    renderSimulatedSignals();
+    startDemoModeRefresh();
+  }
+}
+
+/** Re-checks profiles after a checkout completes — the webhook lands async. */
+async function refreshSubscriptionStatus() {
+  if (!currentUser) return;
+  await loadSubscriptionStatus(currentUser.id);
+  await renderForSubscriptionState();
+}
+
+// -------------------------------------------------------------------------
+// Simulated/demo signals for unpaid users. Entirely client-side random
+// data — never touches global_signals, never resembles a real quote.
+// Clearly labeled in the UI so it's never mistaken for live data.
+// -------------------------------------------------------------------------
+const DEMO_PAIRS = [
+  ['RELIANCE', 'ONGC'],
+  ['HDFCBANK', 'ICICIBANK'],
+  ['TATASTEEL', 'JSWSTEEL'],
+  ['INFY', 'TCS'],
+  ['SBIN', 'BANKBARODA'],
+];
+
+function generateSimulatedSignals(count = 8) {
+  const now = Date.now();
+  return Array.from({ length: count }, (_, i) => {
+    const [s1, s2] = DEMO_PAIRS[i % DEMO_PAIRS.length];
+    const z = Number((Math.random() * 4 - 2).toFixed(4));
+    const corr = Number((0.7 + Math.random() * 0.25).toFixed(4));
+    const pval = Number((Math.random() * 0.1).toFixed(6));
+    const signalType = z <= -2 ? 'LONG' : z >= 2 ? 'SHORT' : Math.abs(z) >= 1.5 ? 'WATCH' : 'NEUTRAL';
+    return {
+      id: `demo-${i}`,
+      pair_key: `${s1}_${s2}`,
+      symbol_1: s1,
+      symbol_2: s2,
+      signal_type: signalType,
+      z_score: z,
+      correlation: corr,
+      p_value: pval,
+      composite_score: Math.round(Math.abs(z) * 20 + corr * 30),
+      price_1: Number((1000 + Math.random() * 500).toFixed(2)),
+      price_2: Number((500 + Math.random() * 300).toFixed(2)),
+      generated_at: new Date(now - i * 10 * 60 * 1000).toISOString(),
+    };
+  });
+}
+
+let demoRefreshTimer = null;
+
+function renderSimulatedSignals() {
+  const tbody = document.getElementById('live-signals-tbody');
+  if (tbody) {
+    tbody.innerHTML = generateSimulatedSignals().map(row => renderRow(row)).join('');
+  }
+  setConnStatus('demo');
+}
+
+function startDemoModeRefresh() {
+  if (demoRefreshTimer) return;
+  // Reshuffles demo numbers periodically so it doesn't look frozen —
+  // purely cosmetic, no network calls involved.
+  demoRefreshTimer = setInterval(renderSimulatedSignals, 60_000);
+}
+
+function unsubscribeFromDemoMode() {
+  if (demoRefreshTimer) {
+    clearInterval(demoRefreshTimer);
+    demoRefreshTimer = null;
+  }
+}
+
+// =========================================================================
+// Data loading
+// =========================================================================
+async function loadUserWatchlist(userId) {
+  const { data, error } = await sb
+    .from('watchlist')
+    .select('symbol')
+    .eq('user_id', userId);
+
+  if (error) {
+    console.error('Failed to load watchlist:', error);
+    watchedSet = new Set();
+    return;
+  }
+  watchedSet = new Set((data || []).map(r => r.symbol));
+}
+
+async function loadFilteredSignals() {
+  setConnStatus('connecting');
+
+  if (watchedSet.size === 0) {
+    renderEmptyState('Your watchlist is empty — add a symbol or pair to start seeing signals.');
+    setConnStatus('live');
+    return;
+  }
+
+  // Today's signals only, newest first. RLS only returns rows for active
+  // subscribers (see supabase_schema.sql section 3b) — this function should
+  // only be called once isSubscriber is true; renderForSubscriptionState()
+  // handles that branching.
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+
+  const { data, error } = await sb
+    .from('global_signals')
+    .select('*')
+    .gte('generated_at', startOfToday.toISOString())
+    .order('generated_at', { ascending: false })
+    .limit(500); // generous server-side cap; we trim to MAX_ROWS_SHOWN after filtering
+
+  const tbody = document.getElementById('live-signals-tbody');
+  if (error) {
+    console.error('Failed to load global signals:', error);
+    setConnStatus('error');
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--red);padding:20px;">
+        Could not load signals — check Supabase URL/key.</td></tr>`;
+    }
+    return;
+  }
+
+  const matched = (data || []).filter(isSignalWatched).slice(0, MAX_ROWS_SHOWN);
+  matched.forEach(trackLatestPrices);
+
+  if (tbody) {
+    tbody.innerHTML = matched.length
+      ? matched.map(row => renderRow(row)).join('')
+      : `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:20px;">
+           No signals yet today for symbols on your watchlist.</td></tr>`;
+  }
+}
+
+function prependNewSignalIfWatched(row) {
+  trackLatestPrices(row); // keep price cache fresh regardless of watch status
+  if (!isSignalWatched(row)) return; // selective append — silently ignore everything else
+
+  injectFlashStyleOnce();
+  const tbody = document.getElementById('live-signals-tbody');
+  if (!tbody) return;
+
+  if (tbody.children.length === 1 && tbody.children[0].children.length === 1) {
+    tbody.innerHTML = ''; // drop the empty-state placeholder row
+  }
+
+  tbody.insertAdjacentHTML('afterbegin', renderRow(row, true));
+
+  while (tbody.children.length > MAX_ROWS_SHOWN) {
+    tbody.removeChild(tbody.lastElementChild);
+  }
+}
+
+// =========================================================================
+// Realtime — one shared channel on global_signals, filtered client-side
+// per user's watchlist. RLS on global_signals now also gates this stream
+// at the database level (see supabase_schema.sql section 3b): only active
+// subscribers' channels receive INSERT events at all. Call this only when
+// isSubscriber is true.
+// =========================================================================
+function subscribeToLiveSignals() {
+  if (realtimeChannel) {
+    sb.removeChannel(realtimeChannel);
+    realtimeChannel = null;
+  }
+
+  realtimeChannel = sb.channel('global-signals-realtime')
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'global_signals' }, (payload) => {
+      prependNewSignalIfWatched(payload.new);
+    })
+    .subscribe((status) => {
+      if (status === 'SUBSCRIBED') setConnStatus('live');
+      else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') setConnStatus('error');
+    });
+}
+
+function unsubscribeFromLiveSignals() {
+  if (realtimeChannel) {
+    sb.removeChannel(realtimeChannel);
+    realtimeChannel = null;
+  }
+}
+
+// =========================================================================
+// Watchlist management (exposed for your dashboard's add/remove controls)
+// =========================================================================
+async function addToWatchlist(symbol, notes = null) {
+  if (!currentUser) {
+    console.warn('Sign in before editing your watchlist.');
+    return { error: 'not_authenticated' };
+  }
+  const { error } = await sb
+    .from('watchlist')
+    .insert({ user_id: currentUser.id, symbol, notes });
+
+  if (error) {
+    console.error('addToWatchlist failed:', error);
+    return { error };
+  }
+  await loadUserWatchlist(currentUser.id);
+  await loadFilteredSignals();
+  return { error: null };
+}
+
+async function removeFromWatchlist(symbol) {
+  if (!currentUser) return { error: 'not_authenticated' };
+  const { error } = await sb
+    .from('watchlist')
+    .delete()
+    .eq('user_id', currentUser.id)
+    .eq('symbol', symbol);
+
+  if (error) {
+    console.error('removeFromWatchlist failed:', error);
+    return { error };
+  }
+  await loadUserWatchlist(currentUser.id);
+  await loadFilteredSignals();
+  return { error: null };
+}
+
+// =========================================================================
+// Paper trading — per-user, RLS-scoped. The `paper_trades` table only ever
+// holds rows for auth.uid(); the policies in supabase_schema.sql make that
+// a database guarantee, not just an app convention.
+//
+// Entry/exit prices come from the signal's own price_1/price_2 (the master
+// scanner's last fetched price), not a fresh live quote — the frontend has
+// no access to the master Upstox token, by design (see system_config RLS).
+// If you want true tick-level LTP capture at entry/exit instead, add a
+// small Edge Function that proxies a single quote request through the
+// master token and call it from openPaperTrade()/closePaperTrade() in
+// place of the lastPriceBySymbol lookup.
+// =========================================================================
+function fmtPnl(pnl) {
+  if (pnl == null) return '—';
+  const n = Number(pnl);
+  const color = n > 0 ? 'var(--green)' : n < 0 ? 'var(--red)' : 'var(--muted)';
+  return `<span style="color:${color}">${n >= 0 ? '+' : ''}${n.toFixed(2)}</span>`;
+}
+
+function renderPaperTradeRow(t) {
+  return `
+    <tr data-trade-id="${t.id}">
+      <td style="font-weight:700">${t.symbol}</td>
+      <td>${t.side}</td>
+      <td>${Number(t.qty)}</td>
+      <td>${Number(t.entry_price).toFixed(2)}</td>
+      <td>${t.exit_price != null ? Number(t.exit_price).toFixed(2) : '—'}</td>
+      <td>${t.status}</td>
+      <td>${fmtPnl(t.pnl)}</td>
+      <td style="font-size:10px;color:var(--muted)">${new Date(t.opened_at).toLocaleString('en-IN')}</td>
+      <td>
+        ${t.status === 'OPEN'
+          ? `<button onclick="closePaperTrade('${t.id}')">Close</button>
+             <button onclick="cancelPaperTrade('${t.id}')">Cancel</button>`
+          : ''}
+      </td>
+    </tr>`;
+}
+
+async function loadUserPaperTrades() {
+  if (!currentUser) return;
+
+  const { data, error } = await sb
+    .from('paper_trades')
+    .select('*')
+    .eq('user_id', currentUser.id)
+    .order('opened_at', { ascending: false })
+    .limit(100);
+
+  if (error) {
+    console.error('Failed to load paper trades:', error);
+    return;
+  }
+
+  openPaperTradesById = new Map((data || []).filter(t => t.status === 'OPEN').map(t => [t.id, t]));
+
+  const tbody = document.getElementById('paper-trades-tbody');
+  if (!tbody) return; // optional UI block — fine if the dashboard doesn't render this yet
+  tbody.innerHTML = (data || []).length
+    ? data.map(renderPaperTradeRow).join('')
+    : `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:20px;">No paper trades yet.</td></tr>`;
+}
+
+/**
+ * Opens a paper trade for the signed-in user. If entryPrice is omitted,
+ * falls back to the latest price seen for that symbol in the signal feed.
+ */
+async function openPaperTrade({ pairKey = null, symbol, side, qty, entryPrice = null }) {
+  if (!currentUser) {
+    console.warn('Sign in before opening a paper trade.');
+    return { error: 'not_authenticated' };
+  }
+  if (!symbol || !side || !qty || qty <= 0) {
+    console.warn('openPaperTrade requires symbol, side, and a positive qty.');
+    return { error: 'invalid_params' };
+  }
+
+  const price = entryPrice != null ? Number(entryPrice) : lastPriceBySymbol.get(symbol);
+  if (price == null) {
+    console.warn(`No known price for ${symbol} — pass entryPrice explicitly.`);
+    return { error: 'no_price_available' };
+  }
+
+  const { data, error } = await sb
+    .from('paper_trades')
+    .insert({
+      user_id: currentUser.id,
+      pair_key: pairKey,
+      symbol,
+      side,
+      qty,
+      entry_price: price,
+      status: 'OPEN',
+    })
+    .select()
+    .single();
+
+  if (error) {
+    console.error('openPaperTrade failed:', error);
+    return { error };
+  }
+  await loadUserPaperTrades();
+  return { data, error: null };
+}
+
+/** Convenience wrapper — pulls entry price straight off a rendered signal row. */
+function openPaperTradeFromSignal(signalRow, symbol, side, qty) {
+  const price = symbol === signalRow.symbol_1 ? signalRow.price_1
+              : symbol === signalRow.symbol_2 ? signalRow.price_2
+              : null;
+  if (price == null) {
+    console.warn(`${symbol} is not one of this signal's legs (${signalRow.symbol_1}/${signalRow.symbol_2}).`);
+    return Promise.resolve({ error: 'symbol_not_in_signal' });
+  }
+  return openPaperTrade({ pairKey: signalRow.pair_key, symbol, side, qty, entryPrice: price });
+}
+
+/**
+ * Closes an open paper trade and computes realised P&L:
+ *   BUY  -> pnl = (exitPrice - entryPrice) * qty
+ *   SELL -> pnl = (entryPrice - exitPrice) * qty
+ */
+async function closePaperTrade(tradeId, exitPrice = null) {
+  if (!currentUser) return { error: 'not_authenticated' };
+
+  const trade = openPaperTradesById.get(tradeId);
+  if (!trade) {
+    console.warn('Unknown or already-closed trade:', tradeId);
+    return { error: 'trade_not_found' };
+  }
+
+  const price = exitPrice != null ? Number(exitPrice) : lastPriceBySymbol.get(trade.symbol);
+  if (price == null) {
+    console.warn(`No known exit price for ${trade.symbol} — pass exitPrice explicitly.`);
+    return { error: 'no_price_available' };
+  }
+
+  const direction = trade.side === 'BUY' ? 1 : -1;
+  const pnl = Number((direction * (price - Number(trade.entry_price)) * Number(trade.qty)).toFixed(2));
+
+  const { error } = await sb
+    .from('paper_trades')
+    .update({
+      exit_price: price,
+      status: 'CLOSED',
+      pnl,
+      closed_at: new Date().toISOString(),
+    })
+    .eq('id', tradeId)
+    .eq('user_id', currentUser.id); // belt-and-suspenders; RLS already enforces this
+
+  if (error) {
+    console.error('closePaperTrade failed:', error);
+    return { error };
+  }
+  await loadUserPaperTrades();
+  return { error: null, pnl };
+}
+
+async function cancelPaperTrade(tradeId) {
+  if (!currentUser) return { error: 'not_authenticated' };
+
+  const { error } = await sb
+    .from('paper_trades')
+    .update({ status: 'CANCELLED', closed_at: new Date().toISOString() })
+    .eq('id', tradeId)
+    .eq('user_id', currentUser.id);
+
+  if (error) {
+    console.error('cancelPaperTrade failed:', error);
+    return { error };
+  }
+  await loadUserPaperTrades();
+  return { error: null };
+}
+
+// =========================================================================
+// Subscription checkout — Razorpay Subscriptions flow.
+//
+// Creating a Razorpay Subscription requires the Key Secret, which must
+// never touch the browser. So this calls a Supabase Edge Function
+// (create-razorpay-subscription) that does that server-side and hands
+// back a subscription_id, which is safe to open Checkout.js with.
+// =========================================================================
+async function subscribe(plan) {
+  if (!currentUser) {
+    console.warn('Sign in before subscribing.');
+    return;
+  }
+  if (!PRICING[plan]) {
+    console.warn(`Unknown plan: ${plan}`);
+    return;
+  }
+
+  const { data, error } = await sb.functions.invoke('create-razorpay-subscription', {
+    body: { plan },
+  });
+
+  if (error || !data?.subscription_id) {
+    console.error('Could not start checkout:', error || 'no subscription_id returned');
+    return;
+  }
+
+  const checkout = new Razorpay({
+    key: RAZORPAY_KEY_ID,
+    subscription_id: data.subscription_id,
+    name: 'NSE Pair Signals',
+    description: `${PRICING[plan].label} subscription — ₹${PRICING[plan].amountRupees}`,
+    prefill: { email: currentUser.email },
+    theme: { color: '#00e5a0' },
+    handler: function () {
+      // Payment succeeded on Razorpay's side; the webhook flips
+      // is_active_subscriber asynchronously. Give it a moment, then
+      // re-check rather than assuming success immediately.
+      setTimeout(refreshSubscriptionStatus, 3000);
+    },
+    modal: {
+      ondismiss: function () {
+        console.log('Checkout closed without completing payment.');
+      },
+    },
+  });
+
+  checkout.on('payment.failed', function (resp) {
+    console.error('Razorpay payment failed:', resp.error);
+  });
+
+  checkout.open();
+}
+
+// =========================================================================
+// Auth — magic link sign-in/out, monitored via onAuthStateChange
+// =========================================================================
+async function signInWithMagicLink() {
+  const emailEl = document.getElementById('auth-email');
+  const email = emailEl ? emailEl.value.trim() : '';
+  if (!email) {
+    console.warn('Enter an email address first.');
+    return;
+  }
+  const { error } = await sb.auth.signInWithOtp({
+    email,
+    options: { emailRedirectTo: window.location.href },
+  });
+  if (error) console.error('Magic link send failed:', error);
+}
+
+async function signOutUser() {
+  const { error } = await sb.auth.signOut();
+  if (error) console.error('Sign-out failed:', error);
+}
+
+function showAuthGate(show) {
+  const gate = document.getElementById('auth-gate');
+  if (gate) gate.style.display = show ? '' : 'none';
+}
+
+function updateAuthUI(session) {
+  const emailEl = document.getElementById('auth-user-email');
+  if (emailEl) emailEl.textContent = session?.user?.email || '';
+  showAuthGate(!session);
+  if (!session) showSubscribeGate(false); // no subscribe prompt if signed out entirely
+}
+
+async function initializeUserSession(session) {
+  currentUser = session.user;
+  updateAuthUI(session);
+
+  await loadUserWatchlist(currentUser.id);
+  await loadUserPaperTrades();
+  await loadSubscriptionStatus(currentUser.id);
+  await renderForSubscriptionState();
+}
+
+function teardownUserSession() {
+  currentUser = null;
+  isSubscriber = false;
+  watchedSet = new Set();
+  openPaperTradesById = new Map();
+  unsubscribeFromLiveSignals();
+  unsubscribeFromDemoMode();
+  updateAuthUI(null);
+  setConnStatus('signedout');
+  renderEmptyState('Sign in to see your personal signal feed.');
+}
+
+sb.auth.onAuthStateChange((event, session) => {
+  if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
+    if (session) {
+      initializeUserSession(session);
+    } else {
+      teardownUserSession();
+    }
+  } else if (event === 'SIGNED_OUT') {
+    teardownUserSession();
+  } else if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+    // session object refreshed under the hood; no UI action needed
+  }
+});
+
+// Expose hooks for your dashboard's own buttons/forms
+window.signInWithMagicLink = signInWithMagicLink;
+window.signOutUser = signOutUser;
+window.subscribe = subscribe;
+window.addToWatchlist = addToWatchlist;
+window.removeFromWatchlist = removeFromWatchlist;
+window.openPaperTrade = openPaperTrade;
+window.openPaperTradeFromSignal = openPaperTradeFromSignal;
+window.closePaperTrade = closePaperTrade;
+window.cancelPaperTrade = cancelPaperTrade;
+
+// -----------------------------------------------------------------------
+// Boot — onAuthStateChange fires once immediately with the restored
+// session (or null) on page load, so no separate getSession() call is
+// needed here; INITIAL_SESSION above handles it.
+// -----------------------------------------------------------------------
+document.addEventListener('DOMContentLoaded', () => {
+  setConnStatus('signedout');
+  renderEmptyState('Checking your session…');
+});
 </script>
 </body>
 </html>
