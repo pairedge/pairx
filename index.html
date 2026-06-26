@@ -1,21 +1,5 @@
 <!DOCTYPE html>
 <html lang="en">
-   <div id="auth-gate">
-     <input id="auth-email" type="email" placeholder="you@example.com">
-     <button id="btn-send-magic-link" onclick="signInWithMagicLink()">Send magic link</button>
-   </div>
-   <span id="auth-user-email"></span>
-   <button id="btn-sign-out" onclick="signOutUser()">Sign out</button>
-   <span id="live-conn-status"></span>
-   <table><tbody id="live-signals-tbody"></tbody></table>
-
-   <div id="subscribe-gate" style="display:none">
-     <p>You're viewing simulated demo data. Subscribe for live signals:</p>
-     <button onclick="subscribe('monthly')">₹500 / month</button>
-     <button onclick="subscribe('yearly')">₹5000 / year</button>
-   </div>
-
-   <table><tbody id="paper-trades-tbody"></tbody></table>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -553,15 +537,99 @@ tr:hover td { background:rgba(255,255,255,0.02); }
       <div class="theme-dot" data-t="matrix" onclick="setTheme('matrix')"></div>
     </div>
     <span class="refresh-time" id="clock">--:--:--</span>
+
+    <!-- ── AUTH WIDGET (Supabase magic link) ──────────────────── -->
+    <!-- auth-gate is shown/hidden entirely by frontend_sync.js (showAuthGate). -->
+    <div id="auth-gate" style="display:flex;align-items:center;gap:8px;">
+      <input id="auth-email" type="email" placeholder="you@example.com"
+             style="background:var(--surface2);border:1px solid var(--border);color:var(--text);
+                    border-radius:6px;padding:6px 10px;font-family:'Space Mono',monospace;font-size:11px;width:170px;">
+      <button id="btn-send-magic-link" onclick="signInWithMagicLink()"
+              style="background:var(--accent);color:var(--bg);border:none;border-radius:6px;
+                     padding:6px 12px;font-size:11px;font-weight:700;cursor:pointer;">Send Link</button>
+    </div>
+    <!-- These two live outside auth-gate on purpose (matches frontend_sync.js's
+         contract) and are toggled by the small shim script below. -->
+    <span id="auth-user-email" style="display:none;font-family:'Space Mono',monospace;font-size:11px;color:var(--muted);"></span>
+    <button id="btn-sign-out" onclick="signOutUser()" style="display:none;background:transparent;color:var(--muted);
+            border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:11px;cursor:pointer;">Sign out</button>
   </div>
 </header>
 
 <!-- ══ TAB NAVIGATION ════════════════════════════════════════ -->
+<!-- ══ ACCESS GATE ══════════════════════════════════════════
+     Shown whenever the user is signed out OR signed in but not an
+     active subscriber. Controlled by setAppLocked() further down.
+     Nothing past this point (Analyzer, Discovery, Watchlist, Paper,
+     Live Signals, the Upstox token box — all of it) is visible or
+     usable until is_active_subscriber = true for the signed-in user. ══ -->
+<div id="access-gate" style="display:flex;flex-direction:column;align-items:center;justify-content:center;
+     min-height:50vh;text-align:center;gap:14px;padding:40px 20px;">
+  <div style="font-family:'Space Mono',monospace;font-size:11px;letter-spacing:2px;color:var(--muted);text-transform:uppercase;">
+    // Subscription Required
+  </div>
+  <h2 id="access-gate-title" style="margin:0;font-size:22px;">Sign in to continue</h2>
+  <p id="access-gate-msg" style="margin:0;color:var(--muted);max-width:420px;font-size:13px;">
+    Sign in with your email, then subscribe to unlock the Analyzer, Pair
+    Discovery, Watchlist, Paper Trading, and Live Signals.
+  </p>
+  <div id="access-gate-subscribe-buttons" style="display:none;gap:10px;margin-top:6px;">
+    <button onclick="subscribe('monthly')"
+            style="background:var(--accent);color:var(--bg);border:none;border-radius:6px;
+                   padding:10px 20px;font-weight:700;cursor:pointer;">₹500 / month</button>
+    <button onclick="subscribe('yearly')"
+            style="background:var(--accent2);color:var(--bg);border:none;border-radius:6px;
+                   padding:10px 20px;font-weight:700;cursor:pointer;">₹5000 / year</button>
+  </div>
+</div>
+
+<div id="app-locked-content" style="display:none;">
+
 <div class="tab-nav">
   <button class="tab-btn active" onclick="switchTab('analyzer')" id="tab-btn-analyzer">⚡ ANALYZER</button>
   <button class="tab-btn" onclick="switchTab('discovery')" id="tab-btn-discovery">🔍 PAIR DISCOVERY <span class="tb" id="disco-found-badge"></span></button>
   <button class="tab-btn" onclick="switchTab('watchlist')" id="tab-btn-watchlist">📋 WATCHLIST</button>
   <button class="tab-btn" onclick="switchTab('paper')" id="tab-btn-paper">📊 PAPER TRADING</button>
+  <button class="tab-btn" onclick="switchTab('live')" id="tab-btn-live">🟢 LIVE SIGNALS <span id="live-conn-status" style="font-size:9px;"></span></button>
+</div>
+
+<!-- ══ TAB: LIVE (multi-user, subscription-gated signals) ═════ -->
+<div class="tab-page" id="tab-live">
+
+  <div id="subscribe-gate" style="display:none;background:var(--surface);border:1px solid var(--border);
+       border-radius:10px;padding:16px;margin-bottom:16px;">
+    <p style="margin:0 0 10px;font-family:'Space Mono',monospace;font-size:12px;color:var(--muted);">
+      You're viewing simulated demo data. Subscribe for live signals:
+    </p>
+    <button onclick="subscribe('monthly')"
+            style="background:var(--accent);color:var(--bg);border:none;border-radius:6px;
+                   padding:8px 16px;font-weight:700;cursor:pointer;margin-right:8px;">₹500 / month</button>
+    <button onclick="subscribe('yearly')"
+            style="background:var(--accent2);color:var(--bg);border:none;border-radius:6px;
+                   padding:8px 16px;font-weight:700;cursor:pointer;">₹5000 / year</button>
+  </div>
+
+  <div class="upstox-bar">
+    <div style="font-family:'Space Mono',monospace;font-size:9px;color:var(--muted);text-transform:uppercase;letter-spacing:2px;margin-bottom:10px;">// Live Pair Signals (server-side scanner)</div>
+    <table style="width:100%;border-collapse:collapse;">
+      <thead>
+        <tr style="font-family:'Space Mono',monospace;font-size:10px;color:var(--muted);text-transform:uppercase;text-align:left;">
+          <th style="padding:6px;">Pair</th><th style="padding:6px;">Sector</th><th style="padding:6px;">Signal</th>
+          <th style="padding:6px;">Z-Score</th><th style="padding:6px;">Corr</th><th style="padding:6px;">Score</th>
+          <th style="padding:6px;">Generated</th><th style="padding:6px;">Action</th>
+        </tr>
+      </thead>
+      <tbody id="live-signals-tbody"></tbody>
+    </table>
+  </div>
+
+  <div class="upstox-bar" style="margin-top:16px;">
+    <div style="font-family:'Space Mono',monospace;font-size:9px;color:var(--muted);text-transform:uppercase;letter-spacing:2px;margin-bottom:10px;">// My Paper Trades (synced, per-account)</div>
+    <table style="width:100%;border-collapse:collapse;">
+      <tbody id="paper-trades-tbody"></tbody>
+    </table>
+  </div>
+
 </div>
 
 <!-- ══ TAB: ANALYZER (existing content) ══════════════════════ -->
@@ -1422,6 +1490,8 @@ tr:hover td { background:rgba(255,255,255,0.02); }
 </div><!-- /pt-container -->
 
 </div><!-- /tab-paper -->
+
+</div><!-- /app-locked-content -->
 
 </div><!-- /wrapper -->
 
@@ -4829,6 +4899,42 @@ function discoAnalyze(p1, p2) {
   else runAnalysis();
 }
 </script>
+
+<!-- setAppLocked must be defined BEFORE frontend_sync.js loads below, since
+     its onAuthStateChange callback (registered synchronously, but invoked
+     async by the Supabase SDK) may call setAppLocked at any point after
+     that registration — including, in principle, very quickly. Defining
+     it here removes any ordering race. The rest of the app-lockdown shim
+     (header auth UI mirroring) stays further down, after frontend_sync.js,
+     since it only needs to run once sb exists. -->
+<script>
+function setAppLocked(locked, reason) {
+  const gate = document.getElementById('access-gate');
+  const app = document.getElementById('app-locked-content');
+  const title = document.getElementById('access-gate-title');
+  const msg = document.getElementById('access-gate-msg');
+  const subBtns = document.getElementById('access-gate-subscribe-buttons');
+  if (!gate || !app) return;
+
+  app.style.display = locked ? 'none' : 'block';
+  gate.style.display = locked ? 'flex' : 'none';
+  if (!locked) return;
+
+  if (reason === 'unpaid') {
+    if (title) title.textContent = 'Subscribe to unlock the dashboard';
+    if (msg) msg.textContent = "You're signed in, but an active subscription is required to use the Analyzer, Pair Discovery, Watchlist, Paper Trading, and Live Signals.";
+    if (subBtns) subBtns.style.display = 'flex';
+  } else {
+    if (title) title.textContent = 'Sign in to continue';
+    if (msg) msg.textContent = 'Sign in with your email above, then subscribe to unlock the Analyzer, Pair Discovery, Watchlist, Paper Trading, and Live Signals.';
+    if (subBtns) subBtns.style.display = 'none';
+  }
+}
+// Locked by default at first paint, before any auth check resolves —
+// avoids a flash of unlocked content while frontend_sync.js boots.
+setAppLocked(true, 'signedout');
+</script>
+
 <!-- =========================================================================
      FRONTEND SYNC LOGIC (Multi-User, Subscription-Gated) — drop into your
      GitHub Pages dashboard HTML, before </body>.
@@ -4880,7 +4986,7 @@ function discoAnalyze(p1, p2) {
 //   - RLS on watchlist/paper_trades scopes every row to auth.uid()
 //   - system_config (the Upstox token vault) has zero anon/authenticated policies
 // -----------------------------------------------------------------------
-const SUPABASE_URL = 'https://pairedge.github.io/pairx';
+const SUPABASE_URL = 'https://pzdgijavdvnhotqdgckk.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InB6ZGdpamF2ZHZuaG90cWRnY2trIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI0MDg5MTIsImV4cCI6MjA5Nzk4NDkxMn0.IlpdNObOomtx8g8elEsJtCbDyMwxeyArJMH8xJ4JVRk';
 
 // Razorpay's publishable Key ID — NOT the Key Secret. Safe client-side;
@@ -4893,6 +4999,7 @@ const PRICING = {
 };
 
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+window.sb = sb; // exposed so the small header-auth shim (further down) can attach a listener
 
 const MAX_ROWS_SHOWN = 50;
 
@@ -5013,6 +5120,11 @@ function showSubscribeGate(show) {
  */
 async function renderForSubscriptionState() {
   showSubscribeGate(!isSubscriber);
+  // Full app lockdown: the Analyzer / Discovery / Watchlist / Paper /
+  // Live Signals tabs and the Upstox token box all require an active
+  // subscription, not just the multi-user signals feed. See
+  // setAppLocked() further down (outside frontend_sync.js proper).
+  if (typeof setAppLocked === 'function') setAppLocked(!isSubscriber, 'unpaid');
 
   if (isSubscriber) {
     unsubscribeFromDemoMode();
@@ -5528,6 +5640,7 @@ function teardownUserSession() {
   updateAuthUI(null);
   setConnStatus('signedout');
   renderEmptyState('Sign in to see your personal signal feed.');
+  if (typeof setAppLocked === 'function') setAppLocked(true, 'signedout');
 }
 
 sb.auth.onAuthStateChange((event, session) => {
@@ -5565,5 +5678,47 @@ document.addEventListener('DOMContentLoaded', () => {
   renderEmptyState('Checking your session…');
 });
 </script>
+
+
+<!-- Small shim: frontend_sync.js only toggles #auth-gate and #subscribe-gate
+     (the Live Signals tab's own prompt). The full app lockdown
+     (#app-locked-content / #access-gate, via setAppLocked) is defined
+     earlier in the document, before frontend_sync.js loads — see the
+     comment there for why. This block just mirrors signed-in/out state
+     onto the header's email label + sign-out button, which live outside
+     #auth-gate for header layout reasons. -->
+<script>
+(function () {
+  function syncHeaderAuthUI(session) {
+    const emailEl = document.getElementById('auth-user-email');
+    const signOutBtn = document.getElementById('btn-sign-out');
+    if (emailEl) {
+      emailEl.textContent = session?.user?.email || '';
+      emailEl.style.display = session ? 'inline' : 'none';
+    }
+    if (signOutBtn) signOutBtn.style.display = session ? 'inline-block' : 'none';
+  }
+  // sb is created inside frontend_sync.js (module-scope const, not on window),
+  // so we re-listen via the same Supabase client by re-reading it off the
+  // global supabase-js library using the same URL/key constants it set up.
+  // Simplest robust approach: poll briefly for `window.__sbAuthHooked__`
+  // being set by frontend_sync.js's own onAuthStateChange via a tiny patch
+  // below, OR just attach our own listener using the same sb instance if
+  // exposed. frontend_sync.js doesn't expose `sb` on window, so we expose
+  // it ourselves the first time this shim runs, then attach.
+  function tryAttach() {
+    if (window.sb && typeof window.sb.auth?.onAuthStateChange === 'function') {
+      window.sb.auth.onAuthStateChange((_event, session) => syncHeaderAuthUI(session));
+      window.sb.auth.getSession().then(({ data }) => syncHeaderAuthUI(data?.session || null));
+      return true;
+    }
+    return false;
+  }
+  if (!tryAttach()) {
+    const iv = setInterval(() => { if (tryAttach()) clearInterval(iv); }, 50);
+  }
+})();
+</script>
+
 </body>
 </html>
